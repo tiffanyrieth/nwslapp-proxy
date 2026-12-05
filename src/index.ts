@@ -404,6 +404,44 @@ interface SchedSnapRecord {
 	fetchedAt: string; // ISO — surfaced to the app as proxyCachedAsOf; drives the staleness alert
 	body: unknown; // the verbatim full-season scoreboard JSON
 }
+
+// DEMAND-GATED staleness (2026-12-05). The durable copy above is refreshed ONLY when an app asks for the full
+// season, so in the off-season (nobody opens the schedule for a day) it ages past 24h with ESPN perfectly
+// healthy, and the alert paged every day until someone opened the app. Age alone can't tell "nobody asked"
+// from "ESPN stopped answering", so the alert now also needs a FAILED refresh: an app's full-season request
+// whose ESPN fetch failed and fell back. That moment is recorded in the ContentStore (never KV: the 1k/day KV
+// budget is reserved for live matches), at most once per isolate per SCHED_REFRESH_FAIL_RECORD_MS.
+const SCHED_REFRESH_FAIL_KEY = "sched-refresh-fail:usa.nwsl";
+const SCHED_REFRESH_FAIL_RECORD_MS = 10 * 60 * 1000;
+let schedRefreshFailRecordedAt = 0;
+interface SchedRefreshFail {
+	at: string; // ISO time of the latest failed full-season refresh
+	detail: string; // e.g. "/scoreboard upstream 403"
+}
+
+/** The Schedule-freshness row. FAIL only when the copy is past `staleMs` AND an app tried to refresh it after
+ *  the copy was saved AND that failed attempt is itself recent (within `staleMs`), so a single failure doesn't
+ *  page forever once ESPN recovers but nobody has asked again. Pure, so the rule is unit-tested. */
+export function judgeScheduleFreshness(
+	fetchedAt: string | null | undefined,
+	lastFail: SchedRefreshFail | null | undefined,
+	now: number,
+	staleMs: number = SCHED_STALE_ALERT_MS,
+): { status: "ok" | "fail"; detail: string } {
+	const savedAt = fetchedAt ? Date.parse(fetchedAt) : NaN;
+	if (!Number.isFinite(savedAt)) return { status: "ok", detail: "not yet warmed (no KV copy yet)" };
+	const ageH = Math.floor((now - savedAt) / 3_600_000);
+	if (now - savedAt <= staleMs) return { status: "ok", detail: `refreshed ${ageH}h ago` };
+	const failAt = lastFail?.at ? Date.parse(lastFail.at) : NaN;
+	if (Number.isFinite(failAt) && failAt > savedAt && now - failAt <= staleMs) {
+		const failH = Math.floor((now - failAt) / 3_600_000);
+		return {
+			status: "fail",
+			detail: `last refreshed ${ageH}h ago, and an app request ${failH}h ago could not refresh it (${lastFail?.detail ?? "ESPN failed"}). ESPN's full-season query is failing; serving the saved copy (users unaffected; investigate the source shape)`,
+		};
+	}
+	return { status: "ok", detail: `refreshed ${ageH}h ago; no failed refresh since (nobody has needed a fresh copy, normal in the off-season)` };
+}
 // What we tell the CLIENT to cache, regardless of the (much longer) edge TTL. A device that pins a
 // summary for a year is unreachable: no server-side fix can reach it, because the device never even
 // asks. The edge still absorbs the load — a client revalidation is an edge HIT, not an ESPN fetch.
@@ -2511,6 +2549,15 @@ async function proxyAndCache(
 
 	if (!espnResponse?.ok) {
 		const failDetail = `${url.pathname} upstream ${espnResponse ? espnResponse.status : "threw"}`;
+		// An app's NWSL full-season request just failed to refresh: record it for the demand-gated Schedule
+		// freshness check (see judgeScheduleFreshness). ContentStore, throttled per isolate, never KV.
+		if (url.pathname === "/scoreboard" && (url.searchParams.get("league") ?? "usa.nwsl") === "usa.nwsl"
+			&& /^\d{4}$/.test(url.searchParams.get("dates") ?? "")
+			&& Date.now() - schedRefreshFailRecordedAt > SCHED_REFRESH_FAIL_RECORD_MS) {
+			schedRefreshFailRecordedAt = Date.now();
+			const rec: SchedRefreshFail = { at: new Date().toISOString(), detail: failDetail };
+			ctx.waitUntil(contentPut(env, ctx, [{ key: SCHED_REFRESH_FAIL_KEY, value: JSON.stringify(rec), ttlSec: 7 * 86_400 }]));
+		}
 		// Diagnose (2026-09-15): capture a BOUNDED snippet of ESPN's rejection + WAF-signalling headers so
 		// we can tell a WAF pattern-block (self-heals once traffic drops) from an endpoint change (needs a
 		// query fix). Coalesced, so it can't spam; only fires on a real ESPN response (not a throw/skip).
@@ -9329,7 +9376,7 @@ async function runSyntheticChecks(env: Env, ctx: ExecutionContext): Promise<void
 	// the schedule falls back to the durable last-good, so users never see it; this is a to-do signal for
 	// the owner. The probe time rides the SYNTHETIC_LAST_KEY record this pass already rewrites (no extra
 	// KV write). Between probes the last result carries forward, labelled with its age. The ESPN circuit
-	// breaker + schedule-freshness checks below are KV-only and still run every pass.
+	// breaker + schedule-freshness checks below read KV (+ one ContentStore read for freshness) and still run every pass.
 	const prev = (await env.FEED_TAGS.get(SYNTHETIC_LAST_KEY, "json").catch(() => null)) as
 		| { espnAt?: number; checks?: StatusCheck[] }
 		| null;
@@ -9385,23 +9432,17 @@ async function runSyntheticChecks(env: Env, ctx: ExecutionContext): Promise<void
 	});
 
 	// Schedule freshness (2026-09-16) — the durable KV full-season last-good must keep getting refreshed.
-	// If it hasn't been rewritten in >24h, ESPN has quietly stopped serving our full-season query and the
-	// app is living on a stale copy. Users are UNAFFECTED (that's the redundancy contract working) — so
-	// this alert is the ONLY way we'd find out. Missing = not yet warmed (a full-season fetch writes it
-	// within the hour) → not a fail; a hard ESPN outage is already covered by the two checks above.
+	// If ESPN quietly stops serving our full-season query, the app lives on a stale copy and users are
+	// UNAFFECTED (the redundancy contract working), so this alert is the ONLY way we'd find out. Missing =
+	// not yet warmed → not a fail; a hard ESPN outage is already covered by the two checks above.
+	// DEMAND-GATED since 2026-12-05 (owner): stale alone no longer pages, because the copy only refreshes
+	// when an app asks; it pages when an app ASKED and the refresh failed (judgeScheduleFreshness).
 	{
 		const yr = new Date().getUTCFullYear();
 		const schedRec = (await env.FEED_TAGS.get(schedSnapKey("usa.nwsl", yr), "json").catch(() => null)) as SchedSnapRecord | null;
-		const ageMs = schedRec?.fetchedAt ? Date.now() - Date.parse(schedRec.fetchedAt) : null;
-		checks.push({
-			label: "Schedule freshness (durable last-good)",
-			status: ageMs != null && ageMs > SCHED_STALE_ALERT_MS ? "fail" : "ok",
-			detail: ageMs == null
-				? "not yet warmed (no KV copy yet)"
-				: ageMs > SCHED_STALE_ALERT_MS
-					? `last refreshed ${Math.floor(ageMs / 3_600_000)}h ago — ESPN full-season refresh has STOPPED; serving stale (users unaffected — investigate the source shape)`
-					: `refreshed ${Math.floor(ageMs / 3_600_000)}h ago`,
-		});
+		const lastFail = await contentGetJSON<SchedRefreshFail>(env, ctx, SCHED_REFRESH_FAIL_KEY);
+		const judged = judgeScheduleFreshness(schedRec?.fetchedAt, lastFail, Date.now());
+		checks.push({ label: "Schedule freshness (durable last-good)", ...judged });
 	}
 
 	const allFails = checks.filter((c) => c.status === "fail");

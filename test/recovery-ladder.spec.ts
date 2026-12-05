@@ -9,7 +9,7 @@ import {
 	fetchMock,
 } from "cloudflare:test";
 import { describe, it, expect, beforeAll, afterEach } from "vitest";
-import worker from "../src/index";
+import worker, { contentGetJSON } from "../src/index";
 
 const IncomingRequest = Request<unknown, IncomingRequestCfProperties>;
 const ESPN = "https://site.api.espn.com";
@@ -118,5 +118,20 @@ describe("proxyAndCache recovery ladder", () => {
 		expect(body.events.map((e) => e.id)).toEqual(["3501", "3502"]);
 		// Served by step 3.5 (the per-colo snapshot), not step 3.6 (the KV last-good adds this marker).
 		expect(body.proxyCachedAsOf).toBeUndefined();
+	});
+	it("a failed NWSL full-season refresh is recorded for the demand-gated Schedule freshness check", async () => {
+		// The Schedule freshness alert pages only when an app ASKED for the season and the refresh failed
+		// (2026-12-05), so that moment must be recorded. A year nothing else in this file loads, so no edge copy.
+		const yr = new Date().getUTCFullYear() - 3;
+		fetchMock
+			.get(ESPN)
+			.intercept({ path: (p) => p.startsWith(SB_PATH) && p.includes(`dates=${yr}`) })
+			.reply(403, "blocked")
+			.times(2); // busted attempt + un-busted retry
+		const res = await get(`${PROXY}/scoreboard?dates=${yr}&limit=1000`);
+		expect(res.status).toBe(200); // the ladder still serves something
+		const rec = await contentGetJSON<{ at: string; detail: string }>(env, undefined, "sched-refresh-fail:usa.nwsl");
+		expect(rec?.detail).toBe("/scoreboard upstream 403");
+		expect(Date.now() - Date.parse(rec?.at ?? "")).toBeLessThan(60_000);
 	});
 });
